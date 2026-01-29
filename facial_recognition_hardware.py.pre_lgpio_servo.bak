@@ -1,0 +1,387 @@
+import json
+import time
+import pickle
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+import face_recognition
+from picamera2 import Picamera2
+
+import RPi.GPIO as GPIO
+import requests
+
+from notifications import send_telegram, send_email
+
+APP_ROOT = Path(__file__).resolve().parent
+SNAP_DIR = APP_ROOT / "snapshots"
+LOG_DIR = APP_ROOT / "logs"
+SNAP_DIR.mkdir(exist_ok=True)
+LOG_DIR.mkdir(exist_ok=True)
+ERR_LOG = LOG_DIR / "hardware_errors.log"
+
+def log_exc(prefix=""):
+    with open(ERR_LOG, "a") as f:
+        f.write(f"\n[{datetime.now().isoformat()}] {prefix}\n")
+        f.write(traceback.format_exc())
+        f.write("\n")
+
+def now_ts():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def load_cfg():
+    with open(APP_ROOT / "config.json", "r") as f:
+        return json.load(f)
+
+def post_event(cfg, payload):
+    # Hardware process posts to dashboard API (separate process)
+    try:
+        url = cfg["server_url"].rstrip("/") + "/api/event"
+        requests.post(url, json=payload, timeout=3).raise_for_status()
+    except Exception:
+        log_exc("dashboard post failed")
+
+def safe_notify(cfg, text, subject="Pi Security"):
+    try:
+        tg = cfg.get("telegram", {})
+        if tg.get("enabled"):
+            send_telegram(tg["bot_token"], tg["chat_id"], text)
+    except Exception:
+        log_exc("telegram failed")
+    try:
+        em = cfg.get("email", {})
+        if em.get("enabled"):
+            send_email(
+                em["smtp_host"], int(em["smtp_port"]),
+                em["username"], em["password"], em["to"],
+                subject, text
+            )
+    except Exception:
+        log_exc("email failed")
+
+# ---------- RFID (vendor wrapper; NO pip simpleMFRC522) ----------
+def get_rfid_reader():
+    try:
+        from SimpleMFRC522 import SimpleMFRC522  # wrapper file in project root
+        return SimpleMFRC522()
+    except Exception:
+        log_exc("RFID import failed")
+        return None
+
+def authorized_map(cfg):
+    m = {}
+    for item in cfg.get("authorized", []):
+        m[item["name"]] = set(str(x) for x in item.get("rfid_uids", []))
+    return m
+
+# ---------- Servo ----------
+class Servo:
+    def __init__(self, pin, hz, locked_duty, unlocked_duty):
+        self.pin = int(pin)
+        self.locked = float(locked_duty)
+        self.unlocked = float(unlocked_duty)
+        GPIO.setup(self.pin, GPIO.OUT)
+        self.pwm = GPIO.PWM(self.pin, int(hz))
+        self.pwm.start(0)
+        time.sleep(0.2)
+        self.lock()
+
+    def _set(self, duty):
+        self.pwm.ChangeDutyCycle(duty)
+        time.sleep(0.45)
+        self.pwm.ChangeDutyCycle(0)
+        time.sleep(0.1)
+
+    def lock(self):
+        self._set(self.locked)
+
+    def unlock(self):
+        self._set(self.unlocked)
+
+    def cleanup(self):
+        try:
+            self.lock()
+        except Exception:
+            pass
+        try:
+            self.pwm.stop()
+        except Exception:
+            pass
+
+# ---------- Camera ----------
+def init_camera():
+    picam2 = Picamera2()
+    picam2.configure(picam2.create_preview_configuration(main={"format": "XRGB8888", "size": (1280, 720)}))
+    picam2.start()
+    time.sleep(0.6)
+    return picam2
+
+def capture_frame(picam2):
+    return picam2.capture_array()
+
+# ---------- Face recognition (same core as your file) ----------
+def load_encodings():
+    print("[INFO] loading encodings...")
+    with open("encodings.pickle", "rb") as f:
+        data = pickle.loads(f.read())
+    return data["encodings"], data["names"]
+
+def process_frame(frame, known_face_encodings, known_face_names, cv_scaler=4):
+    resized_frame = cv2.resize(frame, (0, 0), fx=(1/cv_scaler), fy=(1/cv_scaler))
+    rgb_resized_frame = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
+
+    face_locations = face_recognition.face_locations(rgb_resized_frame)
+    face_encodings = face_recognition.face_encodings(rgb_resized_frame, face_locations, model='large')
+
+    face_names = []
+    best_name = "Unknown"
+
+    for face_encoding in face_encodings:
+        matches = face_recognition.compare_faces(known_face_encodings, face_encoding)
+        name = "Unknown"
+
+        face_distances = face_recognition.face_distance(known_face_encodings, face_encoding)
+        best_match_index = int(np.argmin(face_distances)) if len(face_distances) else 0
+        if len(matches) and matches[best_match_index]:
+            name = known_face_names[best_match_index]
+
+        face_names.append(name)
+
+        # Prefer any known person if seen during session
+        if best_name == "Unknown" and name != "Unknown":
+            best_name = name
+
+    return best_name, face_names, face_locations
+
+# ---------- LDR digital threshold ----------
+def is_low_light(cfg):
+    pin = int(cfg["pins"]["ldr_gpio"])
+    active = int(cfg["door"].get("low_light_gpio_active", 1))
+    return GPIO.input(pin) == active
+
+def save_snapshot(frame):
+    fn = datetime.now().strftime("%Y%m%d_%H%M%S") + ".jpg"
+    cv2.imwrite(str(SNAP_DIR / fn), frame)
+    return fn
+
+def door_session(cfg, picam2, servo, rfid_reader, known_enc, known_names):
+    ts = now_ts()
+    pins = cfg["pins"]
+    led_pin = int(pins["fill_led"])
+
+    session_s = float(cfg["door"]["session_seconds"])
+    deadline = time.time() + session_s
+
+    fill_on = False
+    best_frame = None
+    best_name = "Unknown"
+
+    # Capture + recognize for session duration
+    try:
+        while time.time() < deadline:
+            try:
+                frame = capture_frame(picam2)
+            except Exception:
+                log_exc("camera capture failed")
+                # try to recover camera once
+                try:
+                    picam2.stop()
+                except Exception:
+                    pass
+                picam2 = init_camera()
+                frame = capture_frame(picam2)
+
+            # LED fill logic
+            low = is_low_light(cfg)
+            if low and not fill_on:
+                GPIO.output(led_pin, 1)
+                fill_on = True
+            if (not low) and fill_on:
+                GPIO.output(led_pin, 0)
+                fill_on = False
+
+            name, _, _ = process_frame(frame, known_enc, known_names, cv_scaler=4)
+
+            if best_frame is None:
+                best_frame = frame
+                best_name = name
+            else:
+                if best_name == "Unknown" and name != "Unknown":
+                    best_frame = frame
+                    best_name = name
+
+            time.sleep(0.05)
+    finally:
+        if fill_on:
+            GPIO.output(led_pin, 0)
+
+    if best_frame is None:
+        best_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    snap_fn = save_snapshot(best_frame)
+
+    amap = authorized_map(cfg)
+    face_ok = best_name in amap
+
+    # RFID read (timeout)
+    rfid_val = None
+    rfid_ok = False
+    msg = ""
+
+    if rfid_reader is not None:
+        timeout_s = float(cfg["door"]["rfid_timeout_seconds"])
+        end = time.time() + timeout_s
+        while time.time() < end and rfid_val is None:
+            try:
+                rid, _txt = rfid_reader.read()
+                rfid_val = str(rid)
+            except Exception:
+                time.sleep(0.2)
+
+        if face_ok and rfid_val is not None:
+            rfid_ok = (rfid_val in amap.get(best_name, set()))
+
+    unlock = bool(face_ok and rfid_ok)
+
+    if unlock:
+        try:
+            servo.unlock()
+            time.sleep(float(cfg["door"]["unlock_seconds"]))
+        except Exception:
+            log_exc("servo unlock failed")
+            msg = "Servo unlock failed"
+        finally:
+            try:
+                servo.lock()
+            except Exception:
+                log_exc("servo relock failed")
+                msg = (msg + " | " if msg else "") + "Servo relock failed"
+        if not msg:
+            msg = "Unlocked then relocked"
+    else:
+        if not face_ok:
+            msg = "Unauthorized face (no unlock)"
+        else:
+            msg = "RFID mismatch/timeout (no unlock)"
+
+    payload = {
+        "ts": ts,
+        "zone": "Door",
+        "name": best_name,
+        "authorized": unlock,
+        "rfid": rfid_val,
+        "snapshot_path": snap_fn,
+        "message": msg
+    }
+    post_event(cfg, payload)
+    safe_notify(cfg, f"[Door] {ts}\nName: {best_name}\nAuthorized: {unlock}\nRFID: {rfid_val}\n{msg}")
+
+def window_event(cfg):
+    ts = now_ts()
+    pins = cfg["pins"]
+    buzzer = int(pins["buzzer"])
+
+    delay_s = float(cfg["window"]["delay_seconds"])
+    buzz_s = float(cfg["window"]["buzzer_seconds"])
+
+    time.sleep(delay_s)
+    GPIO.output(buzzer, 1)
+    time.sleep(buzz_s)
+    GPIO.output(buzzer, 0)
+
+    payload = {
+        "ts": ts,
+        "zone": "Window",
+        "name": None,
+        "authorized": None,
+        "rfid": None,
+        "snapshot_path": None,
+        "message": "Window Motion"
+    }
+    post_event(cfg, payload)
+    safe_notify(cfg, f"[Window] {ts}\nWindow Motion\nBuzzer: {buzz_s}s after {delay_s}s delay")
+
+def main():
+    cfg = load_cfg()
+    pins = cfg["pins"]
+
+    door_pir = int(pins["door_pir"])
+    win_pir  = int(pins["window_pir"])
+    ldr_pin  = int(pins["ldr_gpio"])
+    led_pin  = int(pins["fill_led"])
+    servo_pin = int(pins["servo"])
+    buzzer_pin = int(pins["buzzer"])
+
+    GPIO.setwarnings(False)
+    GPIO.setmode(GPIO.BCM)
+
+    GPIO.setup(door_pir, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+    GPIO.setup(win_pir,  GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+    GPIO.setup(ldr_pin,  GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+
+    GPIO.setup(led_pin, GPIO.OUT)
+    GPIO.output(led_pin, 0)
+
+    GPIO.setup(buzzer_pin, GPIO.OUT)
+    GPIO.output(buzzer_pin, 0)
+
+    known_enc, known_names = load_encodings()
+
+    # init camera, servo, rfid
+    picam2 = init_camera()
+    servo = Servo(
+        pin=servo_pin,
+        hz=cfg["servo"]["pwm_hz"],
+        locked_duty=cfg["servo"]["locked_duty"],
+        unlocked_duty=cfg["servo"]["unlocked_duty"],
+    )
+    rfid_reader = get_rfid_reader()
+
+    print("[INFO] hardware loop running (no GUI). Ctrl+C to stop.")
+    print("Door PIR -> recognition session -> (face+RFID) -> servo")
+    print("Window PIR -> delay -> buzzer")
+    print("Dashboard must be running on:", cfg["server_url"])
+
+    last_door = 0.0
+    last_win = 0.0
+    debounce = 2.0
+
+    try:
+        while True:
+            t = time.time()
+
+            if GPIO.input(door_pir) == 1 and (t - last_door) > debounce:
+                last_door = t
+                try:
+                    door_session(cfg, picam2, servo, rfid_reader, known_enc, known_names)
+                except Exception:
+                    log_exc("door session failed")
+
+            if GPIO.input(win_pir) == 1 and (t - last_win) > debounce:
+                last_win = t
+                try:
+                    window_event(cfg)
+                except Exception:
+                    log_exc("window event failed")
+
+            time.sleep(0.05)
+    finally:
+        try:
+            GPIO.output(led_pin, 0)
+            GPIO.output(buzzer_pin, 0)
+        except Exception:
+            pass
+        try:
+            servo.cleanup()
+        except Exception:
+            pass
+        try:
+            picam2.stop()
+        except Exception:
+            pass
+        GPIO.cleanup()
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,78 @@
+{
+  "server_url": "http://127.0.0.1:5000",
+  "pins": {
+    "door_pir": 17,
+    "window_pir": 24,
+    "ldr_gpio": -1,
+    "fill_led": -1,
+    "servo": 18,
+    "buzzer": 23,
+    "rc522_rst": 25
+  },
+  "door": {
+    "session_seconds": 8,
+    "rfid_timeout_seconds": 120,
+    "unlock_seconds": 5,
+    "low_light_gpio_active": 1,
+    "use_fill_led": false,
+    "use_ldr": false,
+    "blacklist_alarm_delay_seconds": 5,
+    "blacklist_buzzer_seconds": 2,
+    "blacklist_decay_rate": 0.3,
+    "blacklist_face_max_distance": 0.6
+  },
+  "window": {
+    "delay_seconds": 5,
+    "buzzer_seconds": 8
+  },
+  "servo": {
+    "pwm_hz": 50,
+    "locked_duty": 2.5,
+    "unlocked_duty": 7.5
+  },
+  "authorized": [
+    {
+      "name": "lamisa",
+      "rfid_uids": [
+        "956807119420"
+      ]
+    },
+    {
+      "name": "rajee",
+      "rfid_uids": [
+        "433580475899"
+      ]
+    }
+  ],
+  "telegram": {
+    "enabled": true,
+    "bot_token": "8511559846:AAFSdOzDjBEwZwERMiwOcJGvpr7BMKDtKdc",
+    "chat_id": "8511559846:AAFSdOzDjBEwZwERMiwOcJGvpr7BMKDtKdc"
+  },
+  "email": {
+    "enabled": false,
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "username": "you@gmail.com",
+    "password": "app_password_here",
+    "to": "you@gmail.com"
+  },
+  "admin": {
+    "token": "PMCzwy7Sd6a9EfLMqQY4xQ"
+  },
+  "notifications": {
+    "telegram": {
+      "enabled": true,
+      "bot_token": "8511559846:AAFSdOzDjBEwZwERMiwOcJGvpr7BMKDtKdc",
+      "chat_id": "8016019197",
+      "send_for": [
+        "door",
+        "window",
+        "blacklist"
+      ],
+      "send_photo_for_door": true,
+      "timeout_seconds": 10,
+      "cooldown_seconds": 0
+    }
+  }
+}
